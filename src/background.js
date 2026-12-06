@@ -302,6 +302,9 @@ async function startDownload(cfg, item, entry) {
   }
   pending[downloadId] = { itemId: item.id, size: item.file.size, attempts };
   await setPending(pending);
+  // A small file can finish before the entry above is stored; its onChanged was then dropped.
+  const [dl] = await b.downloads.search({ id: downloadId });
+  if (dl && dl.state !== 'in_progress') await onDownloadChanged({ id: downloadId, state: { current: dl.state } });
 }
 
 async function attemptsFor(itemId) {
