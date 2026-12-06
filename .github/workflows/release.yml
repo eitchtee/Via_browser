@@ -109,6 +109,8 @@ jobs:
 
       - name: Sign Firefox (unlisted, self-distributed)
         if: env.AMO_JWT_ISSUER != '' && env.AMO_JWT_SECRET != '' && env.FIREFOX_SIGNED != '1'
+        # Mozilla sometimes holds a version for manual review; the other packages still ship.
+        continue-on-error: true
         run: |
           npx --yes web-ext@8 sign \
             --source-dir dist/firefox \
@@ -120,7 +122,7 @@ jobs:
           mv signed/*.xpi "out/via-firefox-$VERSION.xpi"
 
       - name: Firefox update manifest
-        if: env.AMO_JWT_ISSUER != '' && env.AMO_JWT_SECRET != '' && env.FIREFOX_SIGNED != '1'
+        if: hashFiles('out/*.xpi') != ''
         env:
           LINK: https://github.com/${{ github.repository }}/releases/download
         run: |
