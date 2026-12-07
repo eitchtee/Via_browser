@@ -45,6 +45,8 @@ const targets = {
         data_collection_permissions: { required: ['none'] },
         ...(FIREFOX_UPDATE_URL && { update_url: FIREFOX_UPDATE_URL }),
       },
+      // data_collection_permissions needs Firefox for Android 142; without this the linter warns.
+      gecko_android: { strict_min_version: '142.0' },
     };
     return m;
   },
