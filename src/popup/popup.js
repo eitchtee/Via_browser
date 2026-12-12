@@ -2,7 +2,9 @@ import { call, client, errorText, uploadFile } from '../lib/api.js';
 import { b, isFirefox } from '../lib/browser.js';
 import { icon } from '../lib/icons.js';
 import { appendLinkified, isLinkInput, looksLikeLink, normalizeLink, singleLink } from '../lib/links.js';
-import { clearHistory, getConfig, getHistory, putHistory, updateConfig } from '../lib/store.js';
+import {
+  addSent, clearHistory, clearSent, getConfig, getHistory, getSent, putHistory, refreshSent, sentStatus, updateConfig,
+} from '../lib/store.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -48,11 +50,16 @@ async function init() {
   $('as-link').onclick = textToLink;
   setupFileInput();
   $('clear-history').onclick = async () => { await clearHistory(); renderHistory(); };
+  $('clear-sent').onclick = async () => { await clearSent(); renderSent(); };
 
   loadTargets();
   refreshLimits();
   renderHistory();
-  b.storage.onChanged.addListener((changes) => { if (changes.history) renderHistory(); });
+  renderSent();
+  b.storage.onChanged.addListener((changes) => {
+    if (changes.history) renderHistory();
+    if (changes.sent) renderSent();
+  });
 
   [tab] = await b.tabs.query({ active: true, currentWindow: true });
   if (tab?.title) $('page-hint').textContent = tab.title;
@@ -64,6 +71,8 @@ function showTab(name) {
   for (const btn of document.querySelectorAll('[role="tab"]')) btn.setAttribute('aria-selected', String(btn.dataset.tab === name));
   $('tab-send').hidden = name !== 'send';
   $('tab-history').hidden = name !== 'history';
+  $('tab-sent').hidden = name !== 'sent';
+  if (name === 'sent') refreshSent(client(cfg)); // storage.onChanged re-renders when it saves
 }
 
 // --- composer -----------------------------------------------------------------------------
@@ -204,6 +213,12 @@ function selectedTargets() {
   return [...document.querySelectorAll('#targets input:checked')].map((i) => i.value);
 }
 
+/** Device names and @usernames of the selected targets, as shown right now. */
+function selectedLabels() {
+  return [...document.querySelectorAll('#targets input:checked')]
+    .map((i) => (i.value.startsWith('@') ? i.value : i.closest('label').querySelector('.ellipsis').textContent));
+}
+
 function toggleAll() {
   const boxes = [...document.querySelectorAll('#targets input')];
   const all = boxes.every((i) => i.checked);
@@ -232,23 +247,37 @@ function updateSendButton() {
 async function send() {
   if ($('send').disabled) return;
   const to = selectedTargets();
+  const toLabels = selectedLabels();
   const api = client(cfg);
+  // Every push resolves here, so this is where the sent history is written.
+  const push = async (item, fn) => {
+    const entry = { id: crypto.randomUUID(), ...item, to, toLabels, sentAt: new Date().toISOString() };
+    try {
+      const res = await fn();
+      await addSent({ ...entry, ...(res?.id ? sentStatus(entry, res) : { pushId: null }) });
+    } catch (e) {
+      await addSent({ ...entry, error: errorText(e) });
+      throw e;
+    }
+  };
+  const pushJson = (json) => push(json, () => api('/v1/pushes', { method: 'POST', json }));
   $('send').disabled = true;
   setStatus(composing === 'file' ? 'Uploading… keep this open until it finishes.' : 'Sending…');
   try {
     if (composing === 'page') {
-      await api('/v1/pushes', { method: 'POST', json: { kind: 'link', url: tab.url, title: tab.title || null, to } });
+      await pushJson({ kind: 'link', url: tab.url, title: tab.title || null, to });
     } else if (composing === 'link') {
       const url = normalizeLink($('link-url').value);
-      await api('/v1/pushes', { method: 'POST', json: { kind: 'link', url, title: $('link-title').value.trim() || null, to } });
+      await pushJson({ kind: 'link', url, title: $('link-title').value.trim() || null, to });
     } else if (composing === 'text') {
-      await api('/v1/pushes', { method: 'POST', json: { kind: 'note', body: $('text').value, to } });
+      await pushJson({ kind: 'note', body: $('text').value, to });
     } else {
       const items = [...$('file-list').children];
       for (const [i, f] of files.entries()) {
         const bar = items[i].querySelector('.progress');
         bar.hidden = false;
-        await uploadFile(cfg, f, to, (p) => { bar.firstChild.style.width = `${Math.round(p * 100)}%`; });
+        await push({ kind: 'file', file: { name: f.name, size: f.size } },
+          () => uploadFile(cfg, f, to, (p) => { bar.firstChild.style.width = `${Math.round(p * 100)}%`; }));
       }
     }
   } catch (e) {
@@ -309,6 +338,17 @@ async function renderHistory() {
   $('history').replaceChildren(...history.map(historyEntry));
 }
 
+const DELIVERY = { pending: 'queued', delivered: 'delivered', acked: 'received', expired: 'expired' };
+
+async function renderSent() {
+  const sent = await getSent();
+  $('sent-count').textContent = sent.length ? String(sent.length) : '';
+  $('sent-empty').hidden = sent.length > 0;
+  $('clear-sent').parentElement.hidden = sent.length === 0;
+  $('sent').replaceChildren(...sent.map(historyEntry));
+}
+
+/** One received item, or one sent push (has sentAt, toLabels and maybe error). */
 function historyEntry(h) {
   const li = document.createElement('li');
   li.className = `entry${h.sender ? ' shared' : ''}`;
@@ -335,13 +375,19 @@ function historyEntry(h) {
   if (!sub.textContent) sub.remove();
 
   const meta = li.querySelector('.meta');
-  const parts = [relativeTime(h.receivedAt)];
+  const parts = [relativeTime(h.sentAt ?? h.receivedAt)];
   if (h.from) parts.push(h.sender ? `shared by ${h.from}` : `from ${h.from}`);
-  meta.textContent = parts.join(' · ') + ' · ';
-  const status = document.createElement('span');
-  status.textContent = STATUS[h.status] ?? '';
-  if (['failed', 'unavailable', 'recalled'].includes(h.status)) status.className = 'bad';
-  meta.append(status);
+  // Per-target state once the server answered; older entries only have the names.
+  if (h.deliveries?.length) parts.push(h.deliveries.map((d) => `${d.label}: ${DELIVERY[d.state] ?? d.state}`).join(', '));
+  else if (h.toLabels) parts.push(`to ${h.toLabels.join(', ')}`);
+  meta.textContent = parts.join(' · ');
+  const statusText = h.sentAt ? h.error && `Failed: ${h.error}` : STATUS[h.status];
+  if (statusText) {
+    const status = document.createElement('span');
+    status.textContent = statusText;
+    if (h.error || ['failed', 'unavailable', 'recalled'].includes(h.status)) status.className = 'bad';
+    meta.append(' · ', status);
+  }
 
   const actions = li.querySelector('.actions');
   const action = (name, label, fn) => {

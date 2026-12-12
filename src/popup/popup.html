@@ -28,6 +28,7 @@
     <nav class="tabs" role="tablist">
       <button role="tab" id="tab-btn-send" data-tab="send" aria-selected="true">Send</button>
       <button role="tab" id="tab-btn-history" data-tab="history" aria-selected="false">History <span id="history-count" class="count"></span></button>
+      <button role="tab" id="tab-btn-sent" data-tab="sent" aria-selected="false">Sent <span id="sent-count" class="count"></span></button>
     </nav>
 
     <section id="tab-send" role="tabpanel">
@@ -117,6 +118,16 @@
         <p class="muted small">Links, text and files sent to this browser show up here.</p>
       </div>
       <div class="history-foot"><button id="clear-history" class="link-btn small">Clear history</button></div>
+    </section>
+
+    <section id="tab-sent" role="tabpanel" hidden>
+      <ul id="sent" class="history"></ul>
+      <div id="sent-empty" class="empty" hidden>
+        <span data-icon="inbox"></span>
+        <p>Nothing sent yet.</p>
+        <p class="muted small">Links, text and files you send from this browser show up here.</p>
+      </div>
+      <div class="history-foot"><button id="clear-sent" class="link-btn small">Clear sent</button></div>
     </section>
   </main>
 
