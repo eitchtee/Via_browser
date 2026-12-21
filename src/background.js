@@ -252,7 +252,7 @@ async function handle(cfg, item) {
     const openable = isWebUrl(item.url);
     // Links from contacts and plain-http links wait for a click (docs/clients.md).
     const auto = openable && trusted && cfg.settings.autoOpenLinks && item.url.startsWith('https:');
-    if (auto) await b.tabs.create({ url: item.url });
+    if (auto) await b.tabs.create({ url: item.url, active: !cfg.settings.openLinksInBackground });
     await putHistory({ ...entry, status: auto ? 'opened' : 'received' });
     notify(`via:${item.id}`, item.title || hostOf(item.url), auto ? `Opened ${item.url}` : `${item.url}\nClick to open.`, entry.from);
     return true;

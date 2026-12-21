@@ -8,6 +8,7 @@ import { b } from './browser.js';
 export const DEFAULT_SETTINGS = {
   askWhereToSave: false,
   autoOpenLinks: true,
+  openLinksInBackground: false,
   autoCopyText: true,
 };
 
