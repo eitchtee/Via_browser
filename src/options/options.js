@@ -1,7 +1,7 @@
 import { ApiError, call, client, errorText, normalizeServer, originPattern, withSession } from '../lib/api.js';
-import { b } from '../lib/browser.js';
+import { b, isFirefox } from '../lib/browser.js';
 import { icon } from '../lib/icons.js';
-import { getConfig, updateConfig, updateSettings } from '../lib/store.js';
+import { getConfig, signOut, updateConfig, updateSettings } from '../lib/store.js';
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ['step-server', 'step-account', 'step-done', 'settings'];
@@ -61,6 +61,11 @@ async function onServer(e) {
     server = normalizeServer($('server').value);
   } catch {
     return status('server-status', 'That doesn’t look like a web address.', 'error');
+  }
+  // Firefox upgrades an extension's http requests to https, and Mozilla's policies forbid
+  // sending user data unencrypted, so don't leave the user with a bare "couldn't connect".
+  if (isFirefox && server.startsWith('http:') && !/^http:\/\/(localhost|127\.|\[::1\])/.test(server)) {
+    return status('server-status', 'In Firefox, Via only works with servers that use https.', 'error');
   }
   busy($('server-go'), true);
   try {
@@ -172,7 +177,7 @@ async function checkConnection() {
     fact.className = 'bad';
     fact.textContent = errorText(err);
     if (err instanceof ApiError && err.code === 'invalid_token') {
-      await updateConfig({ token: null });
+      cfg = await signOut();
       startOnboarding();
     }
   }
@@ -264,8 +269,7 @@ async function onRemove(e) {
 }
 
 async function signOutLocally() {
-  cfg = await updateConfig({ token: null, deviceId: null });
-  await b.storage.local.remove(['handled', 'pending', 'deviceCache']);
+  cfg = await signOut();
   b.runtime.sendMessage({ target: 'background', type: 'reconnect' }).catch(() => {});
   status('remove-status', '');
   startOnboarding();

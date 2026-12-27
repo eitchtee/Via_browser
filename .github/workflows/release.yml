@@ -45,22 +45,43 @@ concurrency:
   group: release-${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
-  package:
+  # Apart from the packaging job, so the linter's many dependencies never get near a secret.
+  lint:
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      GH_TOKEN: ${{ github.token }}
-      AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
-      AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
-      CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
-      CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
-      CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
-      CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
-      CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Test
+        run: node --test
+
+      - name: Lint the Firefox build
+        run: |
+          node scripts/build.mjs
+          npx --yes web-ext@8.10.0 lint --source-dir dist/firefox --self-hosted
+
+  package:
+    needs: lint
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      # The secrets themselves only go to the steps that use them.
+      HAS_AMO: ${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}
+      HAS_CRX: ${{ secrets.CRX_PRIVATE_KEY != '' }}
+      HAS_CWS: ${{ secrets.CWS_EXTENSION_ID != '' && secrets.CWS_CLIENT_ID != '' && secrets.CWS_CLIENT_SECRET != '' && secrets.CWS_REFRESH_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
@@ -76,6 +97,8 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Check what the release already has
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           assets=$(gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')
           if grep -qx "via-firefox-$VERSION.xpi" <<< "$assets"; then
@@ -89,17 +112,15 @@ jobs:
           CRX_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/updates.xml
         run: node scripts/build.mjs
 
-      - name: Lint the Firefox build
-        run: npx --yes web-ext@8 lint --source-dir dist/firefox --self-hosted
-
       - name: Package Chrome
         run: |
           mkdir -p out
           (cd dist/chrome && zip -qr "../../out/via-chrome-$VERSION.zip" .)
 
       - name: Package Chromium (.crx)
-        if: env.CRX_PRIVATE_KEY != ''
+        if: env.HAS_CRX == 'true'
         env:
+          CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
           LINK: https://github.com/${{ github.repository }}/releases/download
         run: |
           (cd dist/chromium && zip -qr "$RUNNER_TEMP/chromium.zip" .)
@@ -108,11 +129,14 @@ jobs:
           (cd out && zip -q "via-chromium-$VERSION-crx.zip" "via-chromium-$VERSION.crx")
 
       - name: Sign Firefox (unlisted, self-distributed)
-        if: env.AMO_JWT_ISSUER != '' && env.AMO_JWT_SECRET != '' && env.FIREFOX_SIGNED != '1'
+        if: env.HAS_AMO == 'true' && env.FIREFOX_SIGNED != '1'
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         # Mozilla sometimes holds a version for manual review; the other packages still ship.
         continue-on-error: true
         run: |
-          npx --yes web-ext@8 sign \
+          npx --yes web-ext@8.10.0 sign \
             --source-dir dist/firefox \
             --channel unlisted \
             --api-key "$AMO_JWT_ISSUER" \
@@ -140,18 +164,25 @@ jobs:
           cat out/updates.json
 
       - name: Package Firefox unsigned (no AMO key)
-        if: env.AMO_JWT_ISSUER == '' || env.AMO_JWT_SECRET == ''
+        if: env.HAS_AMO != 'true'
         run: |
           echo "::warning::AMO_JWT_ISSUER/AMO_JWT_SECRET not set: attaching an unsigned Firefox build without auto-update"
           (cd dist/firefox && zip -qr "../../out/via-firefox-$VERSION-unsigned.zip" .)
 
       - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" out/* --clobber --repo "${{ github.repository }}"
 
       - name: Publish to the Chrome Web Store
-        if: github.event_name == 'release' && env.CWS_EXTENSION_ID != '' && env.CWS_CLIENT_ID != '' && env.CWS_CLIENT_SECRET != '' && env.CWS_REFRESH_TOKEN != ''
+        if: github.event_name == 'release' && env.HAS_CWS == 'true'
+        env:
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
         run: |
-          npx --yes chrome-webstore-upload-cli@3 \
+          npx --yes chrome-webstore-upload-cli@3.5.0 \
             --source "out/via-chrome-$VERSION.zip" \
             --extension-id "$CWS_EXTENSION_ID" \
             --client-id "$CWS_CLIENT_ID" \

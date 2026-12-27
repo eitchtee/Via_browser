@@ -12,13 +12,15 @@ between your devices.
 ## Install (development)
 
 ```sh
+npm test
 npm run build        # writes dist/chrome and dist/firefox (no dependencies needed)
 ```
 
 - **Chrome / Edge**: `chrome://extensions` → *Developer mode* → *Load unpacked* → pick
   `dist/chrome` (or `src/`, which is the Chrome build).
 - **Firefox** (140+): `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on* → pick
-  `dist/firefox/manifest.json`.
+  `dist/firefox/manifest.json`. Desktop only, and the server must use `https`: Firefox doesn't let
+  extensions send to plain `http` servers.
 
 On first install the setup page opens. Enter your server's address, allow the extension to
 talk to it, sign in, and give this browser a name. The password is only used to register the
@@ -82,8 +84,9 @@ The extension follows Via's [client guide](https://github.com/eitchtee/Via/blob/
 - Handling is idempotent on the item id, recalled items cancel their download, and a revoked
   device signs out with a notification.
 - Only `https` links from your own devices open automatically. Links from contacts or over plain
-  `http` wait for a click on the notification or in the history. Text from contacts isn't
-  copied automatically.
+  `http` wait for a click on the notification or in the history, and so do files from contacts,
+  which stay on the server until saved. Text from contacts isn't copied automatically.
+- Signing out, or being removed from the account, deletes the history.
 - File names are sanitized before saving, and everything is displayed as text, never HTML.
 
 Renaming this browser uses `PATCH /v1/devices/me` with the device token. On older servers

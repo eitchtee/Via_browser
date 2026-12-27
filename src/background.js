@@ -5,12 +5,13 @@
 import { ApiError, call, client } from './lib/api.js';
 import { b } from './lib/browser.js';
 import { isWebUrl } from './lib/links.js';
-import { getConfig, getHistory, getPending, putHistory, setPending, updateConfig } from './lib/store.js';
+import {
+  addPending, dropPending, getConfig, getHandled, getHistory, getPending, markHandled, putHistory, signOut,
+} from './lib/store.js';
 
 const ALARM = 'via-sync';
 const WATCHDOG_MS = 70_000; // the server pings every ~25 s
 const MAX_DOWNLOAD_ATTEMPTS = 3;
-const HANDLED_LIMIT = 500;
 
 // --- listeners (registered synchronously so a suspended worker is woken for them) -------
 
@@ -163,7 +164,7 @@ async function signedOutRemotely() {
   stop();
   const cfg = await getConfig();
   if (!cfg.token) return;
-  await updateConfig({ token: null });
+  await signOut();
   b.action.setBadgeText({ text: '!' });
   b.action.setBadgeBackgroundColor({ color: '#b42318' });
   notify('via:signed-out', 'Via: signed out', 'This browser was removed from your Via account. Open the extension to sign in again.');
@@ -201,15 +202,18 @@ async function syncOnce() {
   const api = client(cfg);
   await reconcilePending();
   let cursor = null;
+  const seen = new Set();
   for (;;) {
     const q = new URLSearchParams({ limit: '50' });
     if (cursor) q.set('after', cursor);
     const page = await api(`/v1/inbox?${q}`);
-    if (!page.items.length) return;
+    if (!page.items.length) return markMissing(seen);
+    for (const item of page.items) seen.add(item.id);
+    // Pending first: a finishing download is marked handled before it stops being pending.
+    const inFlight = new Set([...asking, ...Object.values(await getPending()).map((p) => p.itemId)]);
     const handled = await getHandled();
-    const inFlight = new Set(Object.values(await getPending()).map((p) => p.itemId));
-    // Files that failed too often wait for a retry from the history view.
-    for (const h of await getHistory()) if (h.status === 'failed') inFlight.add(h.id);
+    // Files that failed too often, or that a contact sent, wait for a click.
+    for (const h of await getHistory()) if (h.status === 'failed' || isWaitingFile(h)) inFlight.add(h.id);
     const acks = [];
     for (const item of page.items) {
       if (handled.includes(item.id)) {
@@ -219,7 +223,7 @@ async function syncOnce() {
       if (inFlight.has(item.id)) continue;
       try {
         if (await handle(cfg, item)) {
-          await markHandled(item.id);
+          await markHandled(item.id).catch(warnStorage);
           acks.push(item.id);
         }
       } catch (e) {
@@ -231,6 +235,22 @@ async function syncOnce() {
     cursor = page.cursor;
   }
 }
+
+const isWaitingFile = (h) => h.kind === 'file' && h.status === 'received';
+
+/** A file the user asked for can be gone by then: it expired or was recalled. */
+async function markMissing(seen) {
+  const inFlight = new Set(Object.values(await getPending()).map((p) => p.itemId));
+  for (const h of await getHistory()) {
+    if (h.kind === 'file' && h.status === 'downloading' && !seen.has(h.id) && !inFlight.has(h.id)) {
+      await putHistory({ id: h.id, status: 'unavailable' });
+    }
+  }
+}
+
+// Storage can fail, e.g. when full. That must not make an item be handled again.
+const warnStorage = (e) => console.warn('Via: could not save', e);
+const saveHistory = (entry) => putHistory(entry).catch(warnStorage);
 
 /** Handle one item. Returns true when it can be acked now (files ack when saved). */
 async function handle(cfg, item) {
@@ -253,27 +273,43 @@ async function handle(cfg, item) {
     // Links from contacts and plain-http links wait for a click (docs/clients.md).
     const auto = openable && trusted && cfg.settings.autoOpenLinks && item.url.startsWith('https:');
     if (auto) await b.tabs.create({ url: item.url, active: !cfg.settings.openLinksInBackground });
-    await putHistory({ ...entry, status: auto ? 'opened' : 'received' });
+    await saveHistory({ ...entry, status: auto ? 'opened' : 'received' });
     notify(`via:${item.id}`, item.title || hostOf(item.url), auto ? `Opened ${item.url}` : `${item.url}\nClick to open.`, entry.from);
     return true;
   }
 
   if (item.kind === 'note') {
-    const text = item.body ?? item.title ?? '';
-    const auto = trusted && cfg.settings.autoCopyText;
-    if (auto) await copyText(text);
-    await putHistory({ ...entry, status: auto ? 'copied' : 'received' });
+    const text = item.body || item.title || '';
+    const auto = trusted && cfg.settings.autoCopyText
+      && await copyText(text).then(() => true, (e) => console.warn('Via: could not copy', e));
+    await saveHistory({ ...entry, status: auto ? 'copied' : 'received' });
     notify(`via:${item.id}`, item.title || (auto ? 'Text copied to clipboard' : 'New text'), auto ? text : `${text}\nClick to copy.`, entry.from);
     return true;
   }
 
   if (item.kind === 'file') {
     if (!item.file?.available) {
-      await putHistory({ ...entry, status: 'unavailable' });
+      await saveHistory({ ...entry, status: 'unavailable' });
       notify(`via:${item.id}`, item.file?.name ?? 'File', 'This file is no longer available on the server.', entry.from);
       return true;
     }
-    await startDownload(cfg, item, entry);
+    const known = (await getHistory()).find((h) => h.id === item.id);
+    if (!trusted && known?.status !== 'downloading') {
+      // Not acked, so the server keeps the file until it's saved or expires.
+      await putHistory({ ...entry, status: 'received' });
+      notify(`via:${item.id}`, item.file.name, 'Click to save this file.', entry.from);
+      return false;
+    }
+    if (!cfg.settings.askWhereToSave) {
+      await startDownload(cfg, item, entry);
+      return false;
+    }
+    // Firefox waits for the save dialog's answer: ask one at a time, without holding up the sync.
+    asking.add(item.id);
+    lastDialog = lastDialog
+      .then(() => startDownload(cfg, item, entry))
+      .catch((e) => console.warn('Via: could not download', item.id, e))
+      .finally(() => asking.delete(item.id));
     return false;
   }
 
@@ -282,8 +318,10 @@ async function handle(cfg, item) {
 
 // --- files ------------------------------------------------------------------------------
 
+const asking = new Set(); // ids of files waiting for a save dialog
+let lastDialog = Promise.resolve();
+
 async function startDownload(cfg, item, entry) {
-  const pending = await getPending();
   const attempts = (await attemptsFor(item.id)) + 1;
   await putHistory({ ...entry, status: 'downloading', attempts });
   let downloadId;
@@ -298,44 +336,52 @@ async function startDownload(cfg, item, entry) {
   } catch (e) {
     // Firefox rejects when the user cancels the save dialog.
     if (/cancel/i.test(e?.message ?? '')) return finishFile(item.id, 'cancelled');
-    throw e;
+    return failDownload({ itemId: item.id, attempts }, e?.message);
   }
-  pending[downloadId] = { itemId: item.id, size: item.file.size, attempts };
-  await setPending(pending);
+  await addPending(downloadId, { itemId: item.id, size: item.file.size, attempts });
   // A small file can finish before the entry above is stored; its onChanged was then dropped.
-  const [dl] = await b.downloads.search({ id: downloadId });
-  if (dl && dl.state !== 'in_progress') await onDownloadChanged({ id: downloadId, state: { current: dl.state } });
+  await settleDownload(downloadId);
 }
 
 async function attemptsFor(itemId) {
   return (await getHistory()).find((h) => h.id === itemId)?.attempts ?? 0;
 }
 
-async function onDownloadChanged(delta) {
+function onDownloadChanged(delta) {
   const state = delta.state?.current;
-  if (state !== 'complete' && state !== 'interrupted') return;
-  const pending = await getPending();
-  const p = pending[delta.id];
-  if (!p) return;
-  delete pending[delta.id];
-  await setPending(pending);
+  if (state === 'complete' || state === 'interrupted') return settleDownload(delta.id);
+}
 
-  const [dl] = await b.downloads.search({ id: delta.id });
-  if (state === 'complete') {
+/** Finish a download that ended. Several events can report the same one, so one at a time. */
+function settleDownload(id) {
+  return navigator.locks.request(`via-download-${id}`, async () => {
+    const p = (await getPending())[id];
+    if (!p) return;
+    const [dl] = await b.downloads.search({ id });
+    if (dl?.state === 'in_progress') return;
     // The browser writes straight to disk, so the size is what can be checked here.
     const size = dl?.fileSize > 0 ? dl.fileSize : dl?.bytesReceived;
-    if (size === p.size) return finishFile(p.itemId, 'downloaded', delta.id, dl?.filename);
-    await b.downloads.removeFile(delta.id).catch(() => {});
-    return failDownload(p, `size mismatch (${size} of ${p.size} bytes)`);
-  }
-  const error = delta.error?.current ?? dl?.error;
-  if (error === 'USER_CANCELED') return finishFile(p.itemId, 'cancelled');
-  return failDownload(p, error);
+    if (dl?.state === 'complete' && size === p.size) {
+      await finishFile(p.itemId, 'downloaded', id, dl.filename);
+      return dropPending(id);
+    }
+    if (dl?.error === 'USER_CANCELED') {
+      await finishFile(p.itemId, 'cancelled');
+      return dropPending(id);
+    }
+    await dropPending(id);
+    if (!dl) return; // forgotten by the browser, e.g. after a restart: the next sync starts over
+    if (dl.state === 'complete') {
+      await b.downloads.removeFile(id).catch(() => {});
+      return failDownload(p, `size mismatch (${size} of ${p.size} bytes)`);
+    }
+    return failDownload(p, dl.error);
+  });
 }
 
 async function finishFile(itemId, status, downloadId = null, path = null) {
   const cfg = await getConfig();
-  await putHistory({ id: itemId, status, downloadId, path });
+  await saveHistory({ id: itemId, status, downloadId, path });
   await markHandled(itemId);
   if (cfg.token) await call(cfg.server, `/v1/inbox/${itemId}/ack`, { method: 'POST', token: cfg.token }).catch(() => {});
   if (status === 'downloaded') {
@@ -356,42 +402,38 @@ async function failDownload(p, reason) {
   sync();
 }
 
-/** Forget in-flight downloads the browser no longer knows about (e.g. after a restart). */
+/** Settle downloads that ended while the background was suspended. */
 async function reconcilePending() {
-  const pending = await getPending();
-  let changed = false;
-  for (const [id, p] of Object.entries(pending)) {
-    const [dl] = await b.downloads.search({ id: Number(id) });
-    if (dl?.state === 'in_progress') continue;
-    delete pending[id];
-    changed = true;
-    if (dl?.state === 'complete' && (dl.fileSize > 0 ? dl.fileSize : dl.bytesReceived) === p.size) {
-      await finishFile(p.itemId, 'downloaded', dl.id, dl.filename);
-    }
-  }
-  if (changed) await setPending(pending);
+  for (const id of Object.keys(await getPending())) await settleDownload(Number(id));
 }
 
 async function dropRecalled(itemId) {
+  if ((await getHistory()).some((h) => h.id === itemId && isWaitingFile(h))) {
+    await putHistory({ id: itemId, status: 'recalled' });
+    b.notifications.clear(`via:${itemId}`);
+  }
   const pending = await getPending();
   for (const [id, p] of Object.entries(pending)) {
     if (p.itemId !== itemId) continue;
-    delete pending[id];
-    await setPending(pending);
+    await dropPending(id);
     await b.downloads.cancel(Number(id)).catch(() => {});
     await b.downloads.erase({ id: Number(id) }).catch(() => {});
     await putHistory({ id: itemId, status: 'recalled' });
   }
 }
 
-/** A name that is safe on every OS; the browser adds " (1)" on conflicts. */
+/** A name that every OS and browser accepts; the browser adds " (1)" on conflicts. */
 function sanitizeFilename(name) {
-  let s = String(name ?? '')
-    .replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_')
-    .replace(/^[\s.]+|[\s.]+$/g, '')
-    .slice(0, 180);
+  const trim = (s) => s.replace(/^[\s.~]+|[\s.~]+$/g, '');
+  let s = trim(String(name ?? '')
+    .replace(/\p{Cf}/gu, '') // invisible, e.g. right-to-left marks
+    .replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_'));
+  const ext = /\.[^.\s]{1,20}$/.exec(s)?.[0] ?? '';
+  s = trim(s.slice(0, s.length - ext.length).slice(0, 170 - ext.length).replace(/[\ud800-\udbff]$/, ''));
+  s = (s || 'via-file') + ext;
   if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s)) s = `_${s}`;
-  return s || 'via-file';
+  // Browsers refuse to download these.
+  return /\.(lnk|url|scf|local|desktop)$/i.test(s) ? `${s}.download` : s;
 }
 
 // --- clipboard ----------------------------------------------------------------------------
@@ -442,26 +484,17 @@ async function onNotificationClicked(id) {
     await b.tabs.create({ url: entry.url });
     if (entry.status === 'received') await putHistory({ id: itemId, status: 'opened' });
   } else if (entry.kind === 'note') {
-    await copyText(entry.body ?? entry.title ?? '');
+    await copyText(entry.body || entry.title || '');
     if (entry.status === 'received') await putHistory({ id: itemId, status: 'copied' });
+  } else if (isWaitingFile(entry)) {
+    await putHistory({ id: itemId, status: 'downloading', attempts: 0 });
+    await sync();
   } else if (entry.kind === 'file' && entry.downloadId != null) {
     b.downloads.show(entry.downloadId);
   }
 }
 
 // --- helpers ------------------------------------------------------------------------------
-
-async function getHandled() {
-  const { handled = [] } = await b.storage.local.get('handled');
-  return handled;
-}
-
-async function markHandled(id) {
-  const handled = await getHandled();
-  if (handled.includes(id)) return;
-  handled.push(id);
-  await b.storage.local.set({ handled: handled.slice(-HANDLED_LIMIT) });
-}
 
 /** Name of one of our devices, from a cache refreshed at most every 10 minutes. */
 async function deviceName(cfg, deviceId) {

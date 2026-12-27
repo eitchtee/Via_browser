@@ -14,6 +14,7 @@ let cfg;
 let composing = null; // 'page' | 'link' | 'file' | 'text'
 let tab = null;
 let files = [];
+let sending = false;
 
 for (const el of document.querySelectorAll('[data-icon]')) el.replaceChildren(icon(el.dataset.icon));
 $('open-settings').replaceChildren(icon('settings'));
@@ -153,7 +154,7 @@ function renderFiles() {
     const size = li.querySelector('.row span:nth-child(2)');
     size.textContent = tooBig ? `too large (max ${formatSize(max)})` : formatSize(f.size);
     if (tooBig) size.style.color = 'var(--danger)';
-    li.querySelector('button').onclick = () => { files.splice(i, 1); renderFiles(); updateSendButton(); };
+    li.querySelector('button').onclick = () => { if (sending) return; files.splice(i, 1); renderFiles(); updateSendButton(); };
     return li;
   }));
 }
@@ -231,7 +232,7 @@ function updateSendButton() {
   const boxes = document.querySelectorAll('#targets input');
   $('select-all').textContent = boxes.length && [...boxes].every((i) => i.checked) ? 'Select none' : 'Select all';
   $('select-all').hidden = boxes.length < 2;
-  let ready = n > 0;
+  let ready = n > 0 && !sending;
   if (composing === 'text') ready &&= $('text').value.trim().length > 0 && !$('text-count').classList.contains('over');
   if (composing === 'file') ready &&= files.length > 0 && files.every((f) => !cfg.limits?.max_file_size || f.size <= cfg.limits.max_file_size);
   if (composing === 'page') ready &&= Boolean(tab?.url);
@@ -249,18 +250,21 @@ async function send() {
   const to = selectedTargets();
   const toLabels = selectedLabels();
   const api = client(cfg);
+  // The send's outcome stands even if keeping a record of it fails.
+  const record = (entry) => addSent(entry).catch((e) => console.warn('Via: could not save', e));
   // Every push resolves here, so this is where the sent history is written.
   const push = async (item, fn) => {
     const entry = { id: crypto.randomUUID(), ...item, to, toLabels, sentAt: new Date().toISOString() };
     try {
       const res = await fn();
-      await addSent({ ...entry, ...(res?.id ? sentStatus(entry, res) : { pushId: null }) });
+      await record({ ...entry, ...(res?.id ? sentStatus(entry, res) : { pushId: null }) });
     } catch (e) {
-      await addSent({ ...entry, error: errorText(e) });
+      await record({ ...entry, error: errorText(e) });
       throw e;
     }
   };
   const pushJson = (json) => push(json, () => api('/v1/pushes', { method: 'POST', json }));
+  sending = true;
   $('send').disabled = true;
   setStatus(composing === 'file' ? 'Uploading… keep this open until it finishes.' : 'Sending…');
   try {
@@ -272,19 +276,25 @@ async function send() {
     } else if (composing === 'text') {
       await pushJson({ kind: 'note', body: $('text').value, to });
     } else {
-      const items = [...$('file-list').children];
-      for (const [i, f] of files.entries()) {
-        const bar = items[i].querySelector('.progress');
+      while (files.length) {
+        const f = files[0];
+        const bar = $('file-list').firstElementChild.querySelector('.progress');
         bar.hidden = false;
         await push({ kind: 'file', file: { name: f.name, size: f.size } },
           () => uploadFile(cfg, f, to, (p) => { bar.firstChild.style.width = `${Math.round(p * 100)}%`; }));
+        // Gone from the list, so sending again after a failure doesn't repeat it.
+        files.shift();
+        $('file-list').firstElementChild.remove();
       }
     }
   } catch (e) {
     setStatus(errorText(e), 'error');
-    $('send').disabled = false;
+    sending = false;
+    if (composing === 'file') renderFiles();
+    updateSendButton();
     return;
   }
+  sending = false;
   await updateConfig({ lastTargets: to });
   cfg.lastTargets = to;
   setStatus('Sent', 'ok');
@@ -381,7 +391,8 @@ function historyEntry(h) {
   if (h.deliveries?.length) parts.push(h.deliveries.map((d) => `${d.label}: ${DELIVERY[d.state] ?? d.state}`).join(', '));
   else if (h.toLabels) parts.push(`to ${h.toLabels.join(', ')}`);
   meta.textContent = parts.join(' · ');
-  const statusText = h.sentAt ? h.error && `Failed: ${h.error}` : STATUS[h.status];
+  const statusText = h.sentAt ? h.error && `Failed: ${h.error}`
+    : h.kind === 'file' && h.status === 'received' ? 'Not saved' : STATUS[h.status];
   if (statusText) {
     const status = document.createElement('span');
     status.textContent = statusText;
@@ -403,13 +414,14 @@ function historyEntry(h) {
     action('copy', 'Copy link', (e) => copy(e.currentTarget, h.url));
     action('open', 'Open', () => openFromHistory(h, h.url));
   } else if (h.kind === 'note') {
-    action('copy', 'Copy text', (e) => copy(e.currentTarget, h.body ?? h.title ?? ''));
-    const link = singleLink(h.body ?? h.title);
+    action('copy', 'Copy text', (e) => copy(e.currentTarget, h.body || h.title || ''));
+    const link = singleLink(h.body || h.title || '');
     if (link) action('open', 'Open link', () => openFromHistory(h, link));
   } else if (h.kind === 'file' && h.status === 'downloaded' && h.downloadId != null) {
     action('folder', 'Show in folder', () => b.downloads.show(h.downloadId));
-  } else if (h.kind === 'file' && h.status === 'failed') {
-    action('retry', 'Retry download', async () => {
+  } else if (h.kind === 'file' && (h.status === 'failed' || h.status === 'received')) {
+    const [name, label] = h.status === 'failed' ? ['retry', 'Retry download'] : ['download', 'Save file'];
+    action(name, label, async () => {
       await putHistory({ id: h.id, status: 'downloading', attempts: 0 });
       b.runtime.sendMessage({ target: 'background', type: 'sync' }).catch(() => {});
     });

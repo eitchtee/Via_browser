@@ -14,6 +14,32 @@ export const DEFAULT_SETTINGS = {
 
 const HISTORY_LIMIT = 200;
 const SENT_LIMIT = 500; // keep only the newest 500 sent pushes
+// Chrome gives storage.local 10 MB, and every write fails once it is full.
+const HISTORY_BYTES = 4_000_000;
+const SENT_BYTES = 3_000_000;
+
+const HANDLED_LIMIT = 500;
+
+/** Change a stored value. The background and the popup overlap, so each change takes a lock. */
+function update(key, fallback, change) {
+  return navigator.locks.request(`via-${key}`, async () => {
+    const { [key]: value = fallback } = await b.storage.local.get(key);
+    const next = change(value);
+    await b.storage.local.set({ [key]: next });
+    return next;
+  });
+}
+
+/** The newest entries that fit both limits, and always at least one. */
+function newest(entries, limit, maxBytes) {
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  const end = entries.slice(0, limit).findIndex((e, i) => {
+    bytes += encoder.encode(JSON.stringify(e)).length;
+    return i > 0 && bytes > maxBytes;
+  });
+  return entries.slice(0, end < 0 ? limit : end);
+}
 
 export async function getConfig() {
   const { config = {} } = await b.storage.local.get('config');
@@ -21,9 +47,14 @@ export async function getConfig() {
 }
 
 export async function updateConfig(patch) {
-  const next = { ...(await getConfig()), ...patch };
-  await b.storage.local.set({ config: next });
-  return next;
+  await update('config', {}, (config) => ({ ...config, ...patch }));
+  return getConfig();
+}
+
+/** Forget the account. The next person to use this browser must not see what was sent. */
+export async function signOut() {
+  await b.storage.local.remove(['handled', 'pending', 'deviceCache', 'history', 'sent']);
+  return updateConfig({ token: null, deviceId: null });
 }
 
 export async function updateSettings(patch) {
@@ -38,15 +69,16 @@ export async function getHistory() {
 
 /** Insert or update an entry by item id. */
 export async function putHistory(entry) {
-  const history = await getHistory();
-  const i = history.findIndex((h) => h.id === entry.id);
-  if (i >= 0) history[i] = { ...history[i], ...entry };
-  else history.unshift(entry);
-  await b.storage.local.set({ history: history.slice(0, HISTORY_LIMIT) });
+  await update('history', [], (history) => {
+    const i = history.findIndex((h) => h.id === entry.id);
+    if (i >= 0) history[i] = { ...history[i], ...entry };
+    else history.unshift(entry);
+    return newest(history, HISTORY_LIMIT, HISTORY_BYTES);
+  });
 }
 
 export async function clearHistory() {
-  await b.storage.local.set({ history: [] });
+  await update('history', [], () => []);
 }
 
 export async function getSent() {
@@ -55,8 +87,7 @@ export async function getSent() {
 }
 
 export async function addSent(entry) {
-  const sent = await getSent();
-  await b.storage.local.set({ sent: [entry, ...sent].slice(0, SENT_LIMIT) });
+  await update('sent', [], (sent) => newest([entry, ...sent], SENT_LIMIT, SENT_BYTES));
 }
 
 /** The server's PushStatus as kept in a sent entry, each delivery named as at send time. */
@@ -79,12 +110,11 @@ export async function refreshSent(api) {
     try { fresh[e.id] = sentStatus(e, await api(`/v1/pushes/${e.pushId}`)); } catch { /* 404 or offline: keep the last known state */ }
   }));
   if (!Object.keys(fresh).length) return;
-  const sent = await getSent(); // re-read: a send may have landed while fetching
-  await b.storage.local.set({ sent: sent.map((e) => (fresh[e.id] ? { ...e, ...fresh[e.id] } : e)) });
+  await update('sent', [], (sent) => sent.map((e) => (fresh[e.id] ? { ...e, ...fresh[e.id] } : e)));
 }
 
 export async function clearSent() {
-  await b.storage.local.set({ sent: [] });
+  await update('sent', [], () => []);
 }
 
 export async function getPending() {
@@ -92,6 +122,19 @@ export async function getPending() {
   return pending;
 }
 
-export async function setPending(pending) {
-  await b.storage.local.set({ pending });
+export async function addPending(downloadId, entry) {
+  await update('pending', {}, (pending) => ({ ...pending, [downloadId]: entry }));
+}
+
+export async function dropPending(downloadId) {
+  await update('pending', {}, ({ [downloadId]: _, ...rest }) => rest);
+}
+
+export async function getHandled() {
+  const { handled = [] } = await b.storage.local.get('handled');
+  return handled;
+}
+
+export async function markHandled(id) {
+  await update('handled', [], (handled) => (handled.includes(id) ? handled : [...handled, id].slice(-HANDLED_LIMIT)));
 }
